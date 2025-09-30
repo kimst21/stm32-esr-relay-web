@@ -1,0 +1,307 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : Main program body
+  ******************************************************************************
+  * @attention
+  *
+  * Copyright (c) 2024 STMicroelectronics.
+  * All rights reserved.
+  *
+  * This software is licensed under terms that can be found in the LICENSE file
+  * in the root directory of this software component.
+  * If no LICENSE file comes with this software, it is provided AS-IS.
+  *
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+
+/* Private includes ----------------------------------------------------------*/
+/* USER CODE BEGIN Includes */
+#include <string.h>
+#include <stdio.h>
+/* USER CODE END Includes */
+
+/* Private typedef -----------------------------------------------------------*/
+/* USER CODE BEGIN PTD */
+
+/* USER CODE END PTD */
+
+/* Private define ------------------------------------------------------------*/
+/* USER CODE BEGIN PD */
+#define RELAY_NO           1
+#define NUM_RELAYS         1
+#define RELAY_GPIO         GPIOA
+#define RELAY_PIN          GPIO_PIN_9
+
+#define WIFI_SSID          "your_wifi_ssid"
+#define WIFI_PASSWORD      "your_wifi_password"
+/* USER CODE END PD */
+
+/* Private macro -------------------------------------------------------------*/
+/* USER CODE BEGIN PM */
+
+/* USER CODE END PM */
+
+/* Private variables ---------------------------------------------------------*/
+UART_HandleTypeDef huart2;
+PCD_HandleTypeDef hpcd_USB_OTG_FS;
+
+/* USER CODE BEGIN PV */
+char esp_response[1024];
+uint16_t esp_response_index = 0;
+uint8_t wifi_connected = 0;
+/* USER CODE END PV */
+
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_USART2_UART_Init(void);
+static void MX_USB_OTG_FS_PCD_Init(void);
+/* USER CODE BEGIN PFP */
+void ESP01_SendCommand(const char* command);
+void ESP01_Init(void);
+void ESP01_ConnectToWiFi(void);
+void ESP01_StartWebServer(void);
+void ESP01_ProcessResponse(void);
+/* USER CODE END PFP */
+
+/* Private user code ---------------------------------------------------------*/
+/* USER CODE BEGIN 0 */
+
+// printf 재정의 (USB CDC 통해 출력)
+int _write(int file, char *ptr, int len)
+{
+    HAL_UART_Transmit(&huart2, (uint8_t*)ptr, len, HAL_MAX_DELAY);
+    return len;
+}
+
+// ESP01 명령 전송
+void ESP01_SendCommand(const char* command)
+{
+    char cmd[256];
+    sprintf(cmd, "%s\r\n", command);
+    HAL_UART_Transmit(&huart2, (uint8_t*)cmd, strlen(cmd), HAL_MAX_DELAY);
+    HAL_Delay(100);
+    printf("Sent: %s", cmd);
+}
+
+// ESP01 초기화
+void ESP01_Init(void)
+{
+    printf("Initializing ESP01...\r\n");
+    
+    // ESP01 리셋 및 준비 대기
+    HAL_Delay(2000);
+    
+    // 테스트 명령
+    ESP01_SendCommand("AT");
+    HAL_Delay(1000);
+    
+    // Station 모드로 설정
+    ESP01_SendCommand("AT+CWMODE=1");
+    HAL_Delay(1000);
+    
+    // 다중 연결 허용
+    ESP01_SendCommand("AT+CIPMUX=1");
+    HAL_Delay(1000);
+}
+
+// WiFi 연결
+void ESP01_ConnectToWiFi(void)
+{
+    char cmd[128];
+    printf("Connecting to WiFi...\r\n");
+    
+    sprintf(cmd, "AT+CWJAP=\"%s\",\"%s\"", WIFI_SSID, WIFI_PASSWORD);
+    ESP01_SendCommand(cmd);
+    
+    // 연결 대기
+    HAL_Delay(5000);
+    
+    // IP 주소 확인
+    ESP01_SendCommand("AT+CIFSR");
+    HAL_Delay(1000);
+}
+
+// 웹 서버 시작
+void ESP01_StartWebServer(void)
+{
+    printf("Starting Web Server...\r\n");
+    
+    // 서버 포트 80으로 시작
+    ESP01_SendCommand("AT+CIPSERVER=1,80");
+    HAL_Delay(1000);
+}
+
+// ESP01 응답 처리
+void ESP01_ProcessResponse(void)
+{
+    if(strstr(esp_response, "+IPD") != NULL) {
+        printf("Received HTTP request: %s\r\n", esp_response);
+        
+        // HTTP 요청 파싱
+        char* relay_cmd = strstr(esp_response, "/update?relay=");
+        if(relay_cmd != NULL) {
+            int relay_num = 0;
+            int state = 0;
+            sscanf(relay_cmd, "/update?relay=%d&state=%d", &relay_num, &state);
+            
+            printf("Relay control: relay=%d, state=%d\r\n", relay_num, state);
+            
+            // 릴레이 제어
+            if(relay_num == 1) {
+                if(RELAY_NO) {
+                    HAL_GPIO_WritePin(RELAY_GPIO, RELAY_PIN, state ? GPIO_PIN_RESET : GPIO_PIN_SET);
+                } else {
+                    HAL_GPIO_WritePin(RELAY_GPIO, RELAY_PIN, state ? GPIO_PIN_SET : GPIO_PIN_RESET);
+                }
+            }
+            
+            // HTTP 응답 전송
+            char response[512];
+            sprintf(response, "AT+CIPSEND=0,%d", strlen("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nOK"));
+            ESP01_SendCommand(response);
+            HAL_Delay(100);
+            ESP01_SendCommand("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nOK");
+            HAL_Delay(100);
+            ESP01_SendCommand("AT+CIPCLOSE=0");
+        }
+        else if(strstr(esp_response, "GET / ") != NULL || strstr(esp_response, "GET / HTTP") != NULL) {
+            // HTML 페이지 전송
+            const char* html = 
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/html\r\n"
+                "\r\n"
+                "<!DOCTYPE HTML><html>"
+                "<head>"
+                "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+                "<style>"
+                "html {font-family: Arial; display: inline-block; text-align: center;}"
+                "h2 {font-size: 3.0rem;}"
+                "p {font-size: 3.0rem;}"
+                "body {max-width: 600px; margin:0px auto; padding-bottom: 25px;}"
+                ".switch {position: relative; display: inline-block; width: 120px; height: 68px}"
+                ".switch input {display: none}"
+                ".slider {position: absolute; top: 0; left: 0; right: 0; bottom: 0; background-color: #ccc; border-radius: 34px}"
+                ".slider:before {position: absolute; content: ''; height: 52px; width: 52px; left: 8px; bottom: 8px; background-color: #fff; -webkit-transition: .4s; transition: .4s; border-radius: 68px}"
+                "input:checked+.slider {background-color: #2196F3}"
+                "input:checked+.slider:before {-webkit-transform: translateX(52px); -ms-transform: translateX(52px); transform: translateX(52px)}"
+                "</style>"
+                "</head>"
+                "<body>"
+                "<h2>STM32 Web Server</h2>"
+                "<h4>Relay #1 - GPIO PA9</h4>"
+                "<label class='switch'>"
+                "<input type='checkbox' onchange='toggleCheckbox(this)' id='1'>"
+                "<span class='slider'></span>"
+                "</label>"
+                "<script>"
+                "function toggleCheckbox(element) {"
+                "var xhr = new XMLHttpRequest();"
+                "if(element.checked){ xhr.open('GET', '/update?relay='+element.id+'&state=1', true); }"
+                "else { xhr.open('GET', '/update?relay='+element.id+'&state=0', true); }"
+                "xhr.send();"
+                "}"
+                "</script>"
+                "</body>"
+                "</html>";
+            
+            char send_cmd[64];
+            sprintf(send_cmd, "AT+CIPSEND=0,%d", strlen(html));
+            ESP01_SendCommand(send_cmd);
+            HAL_Delay(100);
+            ESP01_SendCommand(html);
+            HAL_Delay(100);
+            ESP01_SendCommand("AT+CIPCLOSE=0");
+        }
+        
+        // 버퍼 클리어
+        memset(esp_response, 0, sizeof(esp_response));
+        esp_response_index = 0;
+    }
+}
+
+// UART 수신 콜백
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if(huart->Instance == USART2) {
+        if(esp_response_index < sizeof(esp_response) - 1) {
+            esp_response_index++;
+            HAL_UART_Receive_IT(&huart2, (uint8_t*)&esp_response[esp_response_index], 1);
+        }
+        
+        // 데이터 처리
+        ESP01_ProcessResponse();
+    }
+}
+
+/* USER CODE END 0 */
+
+/**
+  * @brief  The application entry point.
+  * @retval int
+  */
+int main(void)
+{
+  /* USER CODE BEGIN 1 */
+
+  /* USER CODE END 1 */
+
+  /* MCU Configuration--------------------------------------------------------*/
+
+  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
+  HAL_Init();
+
+  /* USER CODE BEGIN Init */
+
+  /* USER CODE END Init */
+
+  /* Configure the system clock */
+  SystemClock_Config();
+
+  /* USER CODE BEGIN SysInit */
+
+  /* USER CODE END SysInit */
+
+  /* Initialize all configured peripherals */
+  MX_GPIO_Init();
+  MX_USART2_UART_Init();
+  MX_USB_OTG_FS_PCD_Init();
+  /* USER CODE BEGIN 2 */
+
+  printf("\r\nSTM32F411 Web Server Started\r\n");
+  printf("Clock: 96MHz\r\n");
+  printf("Relay: PA9, ESP01: PA2(TX), PA3(RX)\r\n");
+
+  // ESP01 초기화
+  ESP01_Init();
+  
+  // WiFi 연결
+  ESP01_ConnectToWiFi();
+  
+  // 웹 서버 시작
+  ESP01_StartWebServer();
+  
+  printf("Web Server Ready!\r\n");
+
+  // UART 수신 인터럽트 시작
+  HAL_UART_Receive_IT(&huart2, (uint8_t*)&esp_response[esp_response_index], 1);
+
+  /* USER CODE END 2 */
+
+  /* Infinite loop */
+  /* USER CODE BEGIN WHILE */
+  while (1)
+  {
+    /* USER CODE END WHILE */
+
+    /* USER CODE BEGIN 3 */
+    HAL_Delay(100);
+  }
+  /* USER CODE END 3 */
+}
